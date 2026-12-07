@@ -8,6 +8,7 @@
 <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400;500;700&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
 <style>
 :root{
@@ -274,6 +275,8 @@ table.ledger tr.recon-unmatched .recon-issues{color:var(--sub)}
         <input type="month" id="fMonth" title="発送月">
         <label style="font-size:12px;color:var(--sub);display:flex;gap:4px;align-items:center"><input type="checkbox" id="fWarn">警告ありのみ</label>
         <button class="btn" id="csvBtn">CSV出力</button>
+        <button class="btn" id="bulkPdfBtn" style="background:#ffde45;color:#222;border-color:#d4aa00;font-weight:700">PDF一括ダウンロード</button>
+        <span id="bulkPdfProgress" role="status" aria-live="polite"></span>
         <span class="count" id="count"></span>
       </div>
       <div class="tablewrap">
@@ -1772,6 +1775,45 @@ $("#csvBtn").onclick = () => {
   a.href = URL.createObjectURL(new Blob(["﻿" + csv], { type: "text/csv" }));
   a.download = `運送状台帳_${new Date().toLocaleDateString("sv-SE")}.csv`;
   a.click();
+};
+
+
+// ---------- 添付PDF一括ダウンロード ----------
+$("#bulkPdfBtn").onclick = async () => {
+  const btn = $("#bulkPdfBtn"), progress = $("#bulkPdfProgress");
+  const docs = filtered().flatMap(r => (r.shipment_docs || []).filter(d => d.pdf_path).map(d => ({r,d})));
+  if (!docs.length) { alert("対象の添付PDFがありません"); return; }
+  if (!window.JSZip) { alert("ZIPライブラリを読み込めませんでした。再読み込みしてください。"); return; }
+  if (!confirm(`対象の添付PDF ${docs.length} 件（運送状・インボイス）をダウンロードしますか？`)) return;
+  btn.disabled = true;
+  const zip = new JSZip(), failures = [], used = new Set();
+  const safe = v => String(v || "不明").replace(/[\\/:*?"<>|\x00-\x1f]/g, "_").slice(0, 100);
+  let ok = 0;
+  try {
+    for (let i = 0; i < docs.length; i++) {
+      const {r,d} = docs[i];
+      progress.textContent = `取得中 ${i+1}/${docs.length}`;
+      const type = d.doc_type === "invoice" ? "INVOICE" : "運送状";
+      const base = `${safe(r._date)}_${safe(r.awb_no)}_${type}_${safe((d.pdf_name || "PDF").replace(/\.pdf$/i, ""))}`;
+      let name = base + ".pdf", n = 2;
+      while (used.has(name.toLowerCase())) name = `${base}_${n++}.pdf`;
+      used.add(name.toLowerCase());
+      try {
+        const {data,error} = await sb.storage.from(BUCKET).download(d.pdf_path);
+        if (error || !data || !data.size) throw new Error(error?.message || "空のファイル");
+        zip.file(name, await data.arrayBuffer()); ok++;
+      } catch (e) { failures.push(`${name}: ${e.message || e}`); }
+    }
+    if (!ok) throw new Error("PDFを取得できませんでした。権限や通信状況を確認してください。");
+    if (failures.length) zip.file("取得失敗一覧.txt", failures.join("\r\n"));
+    const blob = await zip.generateAsync({type:"blob"}, m => { progress.textContent = `ZIP作成中 ${Math.round(m.percent)}%`; });
+    const url = URL.createObjectURL(blob), a = document.createElement("a");
+    a.href = url; a.download = `運送状台帳_PDF_${new Date().toLocaleDateString("sv-SE")}.zip`;
+    document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 60000);
+    progress.textContent = `取得 ${ok}/${docs.length} 件`;
+    if (failures.length) alert(`${failures.length} 件の取得に失敗しました。ZIP内の取得失敗一覧をご確認ください。`);
+  } catch (e) { progress.textContent = "失敗"; alert(e.message || String(e)); }
+  finally { btn.disabled = false; }
 };
 
 boot();
